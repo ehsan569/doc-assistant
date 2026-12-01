@@ -1,164 +1,167 @@
-# DuckDB Docs Assistant: a document assistant that shows its sources
+# DuckDB Docs Assistant
 
-A retrieval-augmented generation (RAG) system that answers questions about 20 pages of the DuckDB documentation. It shows the passages it used next to the answer, links every source page, and says **"I couldn't find enough information"** when the documents don't contain the answer.
+## Search DuckDB documentation and explore cited answers with retrieval evaluation
 
-The chatbot is the smaller half of this project. The larger half is the **evaluation**: 30 questions written before any tuning (10 of them deliberately not answerable from the documents), retrieval measured separately from answer quality, and two chunking strategies compared on the same questions. Every number below is generated from files in `eval/results/`. Nothing is estimated.
+DuckDB Docs Assistant helps you find answers within **20 bundled DuckDB documentation pages**. Use its Streamlit interface or search CLI to retrieve relevant passages with BM25 or embedding-based search. With an Anthropic API key, the app can generate an answer with source links and show the passages alongside it. Without a key, it provides search results only. The model is prompted to refuse when evidence is insufficient; that behaviour has not yet been evaluated against the real API.
 
-![Evaluation results page](docs/images/evaluation_results.png)
-
-*The screenshot is from the keyword-search run only. Re-take it after running the dense-retrieval evaluation.*
-
-## Status: what has and has not been run
-
-| Part | State |
-|---|---|
-| Page cleaning, chunking (2 strategies), keyword search (BM25), embedding search (Chroma), cited-answer generation, evaluation scripts, Streamlit app | Built. 38 automated tests pass. |
-| Embedding search | Tested with fake embeddings only (proves the Chroma code works, says nothing about quality). **Not yet run with the real embedding model.** |
-| Answer generation | Tested with a fake model client (parsing, citation checking, refusal handling). **Not yet run against the real API.** |
-| Retrieval evaluation | **Run for keyword search** (both chunking strategies). Dense run pending. |
-| Answer evaluation | **Not run yet.** Needs an Anthropic API key. Correctness needs human labels. |
-| Power BI report | Data export and build guide are in `powerbi/`. The report itself is not built yet. |
-
-## Results
-
-<!-- RESULTS:START -->
-### Retrieval (no LLM involved)
-
-Share of the 20 answerable questions where the right passage came back in the top k. **Page** = the right page is in the top k. **Evidence** = a top-k passage contains the sentence that answers the question. One question = 5 percentage points.
-
-| retriever | strategy | page_hit@1 | page_hit@3 | page_hit@5 | evidence_hit@1 | evidence_hit@3 | evidence_hit@5 | mrr_page |
-|---|---|---|---|---|---|---|---|---|
-| lexical | fixed | 0.95 | 1 | 1 | 0.9 | 0.95 | 0.95 | 0.975 |
-| lexical | headings | 0.95 | 1 | 1 | 0.95 | 0.95 | 1 | 0.975 |
-
-> Dense (embedding) retrieval has **not been run yet** in this repo version, so only the keyword baseline is reported. Run `python eval/run_retrieval_eval.py` to add it.
-
-### Chunking strategies
-
-| strategy | chunks | min_chars | mean_chars | max_chars | under_200_chars |
-|---|---|---|---|---|---|
-| fixed | 267 | 31 | 825 | 998 | 5 |
-| headings | 318 | 38 | 677 | 1000 | 24 |
-
-### Where retrieval missed at rank 1
-
-| question_id | config | page_rank | evidence_rank | top1_chunk | question |
-|---|---|---|---|---|---|
-| q02 | lexical / fixed | 2 | 6 | data__csv__tips.md#2 | How many rows does DuckDB sample by default when detecting CSV column types? |
-| q08 | lexical / fixed | 1 | 2 | guides__performance__indexing.md#1 | How much smaller was the storage size when the timestamp column was ordered in the microbenchmark? |
-| q02 | lexical / headings | 2 | 4 | data__csv__tips.md#6 | How many rows does DuckDB sample by default when detecting CSV column types? |
-
-`page_rank` / `evidence_rank` = position of the first correct passage (empty = not in the top 10).
-
-### Top-1 search score: answerable vs unanswerable questions
-
-| config | answerable | min | mean | max |
-|---|---|---|---|---|
-| lexical / fixed | False | 5.95 | 12.7 | 22.5 |
-| lexical / fixed | True | 12.7 | 19.3 | 30.5 |
-| lexical / headings | False | 8.77 | 13.4 | 22.6 |
-| lexical / headings | True | 13.6 | 21.2 | 36.2 |
-
-If the ranges overlap, a score cut-off alone cannot decide when to refuse.
-
-### Answer quality (separate from retrieval)
-
-> Answer evaluation has **not been run yet** (it needs an Anthropic API key). No answer-quality numbers are reported.
-
-### Run details
-
-| config | run_at | python | embedding_model | questions |
-|---|---|---|---|---|
-| lexical/fixed | 2026-11-26T19:01:07+00:00 | 3.13.18 | - | 30 |
-| lexical/headings | 2026-11-26T19:01:07+00:00 | 3.13.18 | - | 30 |
-
-<!-- RESULTS:END -->
-
-### What the keyword-search run shows
-
-* **Finding the right page is easy here; finding the right sentence is harder.** Page hit@1 is higher than evidence hit@1 for the fixed-size chunks, because the right page can come back with the wrong part of it. Example: for *"How much smaller was the storage size when the timestamp column was ordered in the microbenchmark?"* the right page ranked first, but the passage holding the "2.5× smaller" sentence ranked second.
-* **Competing pages cause real misses.** For *"How many rows does DuckDB sample by default when detecting CSV column types?"* the CSV Tips page has its own "Sample Size" section about *increasing* the sample size, and keyword matching ranked it above the Auto Detection page, which states the default of 20,480 rows. The right passage ranked 4th (heading chunks) or 6th (fixed chunks).
-* **A search score alone cannot decide when to refuse.** The top-1 score ranges for answerable and unanswerable questions overlap (see the table above), so the assistant relies on the model to judge whether the passages are enough, and that behaviour is what the answer evaluation is for.
-
-These are observations from 20 questions on one run. One question is 5 percentage points, so small gaps between strategies are within noise.
-
-## How it works
-
-```
-20 DuckDB doc pages
-   -> clean (strip website template code)          src/docassist/loader.py
-   -> chunk (two strategies)                       src/docassist/chunking.py
-   -> index and search (BM25 or embeddings+Chroma) src/docassist/retrieve.py
-   -> top-k passages
-   -> model answers ONLY from them, as JSON:       src/docassist/generate.py
-        {"answerable": ..., "answer": ..., "citations": [chunk ids]}
-   -> citations are checked against the passages that were actually supplied
-   -> app shows answer, sources, and the passages  app.py
+```mermaid
+flowchart TD
+    A[20 bundled DuckDB documentation pages] --> B[Clean and chunk]
+    B --> C[Fixed chunks or heading chunks with breadcrumbs]
+    C --> D[BM25 or Chroma vector retrieval]
+    Q[User question] --> D
+    D --> E[Top-k passages]
+    E --> F[Search results and source links]
+    E --> G[Optional Anthropic API call]
+    G --> H[Parse answer or refusal and check citation IDs]
+    H --> I[Streamlit answer and passages]
+    F --> I
 ```
 
-Chunking strategies (compared on the same questions):
+![BM25 evaluation dashboard](docs/images/evaluation_results.png)
 
-* **fixed**: every ~1000 characters with 150 overlap, ignoring page structure.
-* **headings**: split at markdown headings first, then cap section size at 1000 characters. The searched text also gets a breadcrumb ("Page title > Section"), so a chunk from the middle of a long section still carries its context. Note this strategy differs from `fixed` in two ways (boundaries and breadcrumb), so a difference between them cannot be attributed to boundaries alone.
+*The dashboard shows the saved keyword-search baseline. Dense retrieval and real API answer evaluation are pending.*
 
-## Quick start
+## Installation and usage
+
+### Install
+
+Download or clone the repository, open a terminal in its root directory, and create an environment:
 
 ```bash
-conda create -n docassist python=3.12 -y && conda activate docassist
+conda create -n docassist python=3.12 -y
+conda activate docassist
 python -m pip install -r requirements.txt
-
-python -m pytest tests -q                                   # run the tests
-python -m src.docassist.search "what is hive partitioning"  # search only, no LLM
-python eval/run_retrieval_eval.py                           # retrieval metrics (first dense run downloads the embedding model)
-
-export ANTHROPIC_API_KEY=...                                # your key, never commit it
-python eval/run_answer_eval.py --retriever dense            # answer evaluation (calls the API)
-python eval/make_report.py                                  # refresh the results block above
-python eval/export_powerbi.py                               # refresh the Power BI data
-streamlit run app.py                                        # the app (and an Evaluation results page)
 ```
 
-The embedding index is stored outside the repo, in `~/.docassist/chroma_db` (override with `DOCASSIST_CHROMA_DIR`). The Python version is 3.12; I could not install the dependencies on Python 3.14.
+Python 3.12 follows the earlier setup recommendation. Dependency comments describe a Python 3.13 Linux build, and saved evaluation metadata records Python 3.13.18. A fresh installation was not verified during this review.
 
-## Repo layout
+### Search the documentation
 
-| Path | What it is |
+Start with BM25, which needs no embedding download or API key:
+
+```bash
+python -m src.docassist.search "what is hive partitioning" --retriever lexical
+DOCASSIST_DEFAULT_RETRIEVER=lexical streamlit run app.py
+```
+
+In the app, enter a question and inspect the retrieved passages and source links. The sidebar lets you choose the retrieval method, chunking strategy and passage count.
+
+### Generate answers
+
+Export your API key and a model available to your Anthropic account before launching the app:
+
+```bash
+export ANTHROPIC_API_KEY="your-api-key"
+export ANTHROPIC_MODEL="your-available-model-id"
+DOCASSIST_DEFAULT_RETRIEVER=lexical streamlit run app.py
+```
+
+Replace both placeholders with your own values. The code's default model is `claude-sonnet-5-5`; its availability was not checked. Environment variables are read directly; `.env` files are not automatically loaded.
+
+### Use embedding search
+
+Select `dense` in the app, or run:
+
+```bash
+python -m src.docassist.search "what is hive partitioning" --retriever dense
+```
+
+The first dense search downloads `sentence-transformers/all-MiniLM-L6-v2`. Both the app and CLI default to dense unless overridden. Chroma stores the index in `~/.docassist/chroma_db`; set `DOCASSIST_CHROMA_DIR` to an absolute path to change it. Embedding dependencies are unpinned, and real embedding retrieval has not been verified in this review.
+
+## Contributor setup and development
+
+Fork or clone the repository, create a working branch, and use the environment and installation steps above. Run commands from the repository root; no separate build step or package-install configuration is supplied.
+
+### Tools and implementation
+
+Python, LangChain text splitters/integrations, rank-bm25, ChromaDB, sentence-transformers, Anthropic API, Streamlit, pandas and pytest form the runtime and test stack. Development tools include **Claude Code** for AI-assisted development, Claude for evaluation question drafting, Conda, Git and GitHub. Power BI CSV exports and a dashboard build guide are included.
+
+Fixed chunking uses recursive character splitting with a 1,000-character limit and configured 150-character overlap. Heading chunking splits at Markdown headings before applying the same size settings, and adds title/heading breadcrumbs to indexed text. The loader strips supported website markup and substitutes the hard-coded version placeholder `2.0.1`.
+
+The generation module parses JSON and removes citation IDs that were not supplied to the model. It flags uncited answers, but does not validate whether a cited passage supports a claim. See [How It Works](docs/HOW_IT_WORKS.md) for the implementation walkthrough.
+
+### Tests and evaluation
+
+```bash
+python -m pytest tests -q
+python eval/verify_questions.py
+python eval/run_retrieval_eval.py --retrievers lexical
+python eval/run_retrieval_eval.py --retrievers dense  # downloads embedding model
+python eval/run_answer_eval.py --retriever lexical  # calls Anthropic API
+python eval/make_report.py
+python eval/export_powerbi.py
+```
+
+Evaluation commands write local result files. Answer evaluation separates retrieval misses from refusals/answers; correctness requires manual `human_correct` labels. `make_report.py` generates the detailed report; it updates a README only when that README contains its results markers. This concise README omits those markers.
+
+**Review checks (2026-12-01):** 13 loader/generation tests passed on Python 3.14.8, and question verification passed. The source defines 38 test cases, matching the previous README's count, but its claim that all 38 pass was not reproduced: the full suite stopped with four collection errors due to missing pandas, Streamlit, LangChain splitters and LangChain core. Chunking, retrieval, answer-evaluation and Streamlit tests therefore did not run. Dependencies were not installed; dense model downloads, live API calls and a fresh app launch were not attempted. Existing dense/generation tests use fake embeddings/model responses.
+
+### Saved evaluation results
+
+The dataset has **30 questions: 20 answerable, 6 off-topic and 4 near-miss unanswerable**. Gold pages and evidence phrases are stored in [`eval/questions.jsonl`](eval/questions.jsonl). The previous README describes questions drafted with Claude before tuning; that chronology cannot be established from this archive.
+
+The saved run is dated **2026-11-26 19:01:07 UTC**, using **Python 3.13.18**. The following BM25 metrics were checked against all 60 saved per-question rows; retrieval was not rerun during this review.
+
+| Chunking | Page Hit@1 | @3 | @5 | Evidence Hit@1 | @3 | @5 | Page MRR |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fixed | 0.95 | 1.00 | 1.00 | 0.90 | 0.95 | 0.95 | 0.975 |
+| Headings | 0.95 | 1.00 | 1.00 | 0.95 | 0.95 | 1.00 | 0.975 |
+
+Hit rates use only the 20 answerable questions. Page Hit@K checks the source page; Evidence Hit@K checks whether a passage contains any gold evidence phrase after lowercasing and normalizing whitespace. MRR uses the first gold-page rank within the top 10 retrieved passages.
+
+| Chunking | Chunks | Min chars | Mean chars | Max chars | Under 200 chars |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 267 | 31 | 825.0 | 998 | 5 |
+| Headings | 318 | 38 | 676.7 | 1000 | 24 |
+
+The CSV sample-size question (`q02`) had page/evidence ranks **2/6** with fixed chunks and **2/4** with headings. The timestamp storage question (`q08`) had ranks **1/2** with fixed chunks: finding the page did not mean finding the evidence first.
+
+| Top-1 BM25 scores, min / mean / max | Answerable | Unanswerable |
+|---|---|---|
+| Fixed | 12.69 / 19.30 / 30.47 | 5.95 / 12.65 / 22.49 |
+| Headings | 13.55 / 21.20 / 36.21 | 8.77 / 13.39 / 22.63 |
+
+Score ranges overlap, so these results do not support a threshold that perfectly separates answerable from unanswerable questions. One answerable question represents five percentage points; the heading comparison also changes breadcrumbs, so it does not isolate chunk boundaries.
+
+See [`eval/results/REPORT.md`](eval/results/REPORT.md) and the adjacent CSV/JSON files for the saved report and run metadata. **There are no saved dense retrieval results, real API answer results or human-labelled answer accuracy figures.**
+
+### Repository structure
+
+| Path | Purpose |
 |---|---|
-| `corpus/docs/` | 20 unmodified DuckDB doc pages, pinned to one commit (see `NOTICE.md`) |
-| `src/docassist/` | loader, chunking, retrieval, generation, search CLI |
-| `app.py`, `pages/` | Streamlit app and results page |
-| `eval/questions.jsonl` | the 30 questions with gold pages and exact evidence sentences |
-| `eval/verify_questions.py` | proves every answer sentence is in the docs and every "unanswerable" topic is absent |
-| `eval/run_retrieval_eval.py`, `run_answer_eval.py` | the two evaluations, kept separate on purpose |
-| `eval/results/` | raw per-question results and the generated `REPORT.md` |
-| `powerbi/` | data exports and a build guide for a Power BI dashboard |
-| `docs/HOW_IT_WORKS.md` | plain-language walkthrough of the code and the decisions |
-| `tests/` | automated tests |
+| `corpus/` | Bundled pages and source manifest |
+| `src/docassist/` | Loader, chunking, retrieval, generation and search CLI |
+| `app.py`, `pages/` | Question interface and evaluation dashboard |
+| `tests/` | Loader, chunking, retrieval, generation, evaluation and app tests |
+| `eval/` | Questions, verification, evaluation, reporting and export scripts |
+| `eval/results/` | Saved BM25 results and run metadata |
+| `powerbi/` | CSV exports and dashboard build guide |
+| `scripts/fetch_corpus.py` | Corpus download script with a pinned commit |
+| `docs/HOW_IT_WORKS.md` | Implementation walkthrough |
 
-## Design decisions
+### Documentation attribution
 
-1. **Pinned corpus.** The 20 pages come from one commit of the DuckDB docs repository, so anyone can reproduce the results. The overlap between pages is deliberate (3 CSV, 2 Parquet, 6 performance pages) so retrieval must choose the right page, not any page on the topic.
-2. **Cleaning the website source.** The pages are Jekyll files. The loader removes the YAML header (keeping only the title), converts `[text]({% link ... %})` to `text`, and removes image tags, Kramdown styling like `{:.language-sql .highlight}`, and HTML comments. `{{ site.latest_duckdb_version }}` is replaced by the fixed text `2.0.1` (a stand-in, not looked up from DuckDB's site configuration); deleting it would leave a broken sentence. Tests check that no template syntax is left.
-3. **A keyword baseline next to embedding search.** BM25 needs no model and gives a reference point. If embeddings do not beat it, that is worth knowing.
-4. **Evidence-level metrics, not just page-level.** "Right page" can hide "wrong part of the page", so each answerable question carries an exact sentence that a retrieved passage must contain. `verify_questions.py` checks those sentences exist in the pages.
-5. **Unanswerable questions tested against the documents, not the world.** A question can be about something DuckDB really does elsewhere (for example reading Excel files) and still be unanswerable here, because these 20 pages never mention it. The correct behaviour is to refuse.
-6. **Structured answers with checked citations.** The model replies in JSON and cites passage ids. Citations that were not among the supplied passages are dropped and reported, and an answer with no valid citation is flagged in the app.
-7. **Retrieval and answer quality are separate evaluations.** Each answer is classified as `retrieval_miss_refused`, `retrieval_miss_answered`, `wrongly_refused`, `answered`, `correct_refusal` or `should_have_refused`, which separates "search failed" from "the model failed". Whether an answer is correct is a human judgement and is reported only from rows that have been labelled.
-8. **Python 3.12.** Installing the splitter on Python 3.14 failed with a dependency conflict, so the project uses 3.12.
+The corpus manifest and download script reference DuckDB documentation commit `f32864d7570205e0863066c84e84bea87022df64`, version 2.0. The archive's claim that files are unmodified copies was not compared with the remote source. See [`NOTICE.md`](NOTICE.md) for DuckDB documentation attribution and its upstream MIT licence reference.
 
-## Limitations
+## Contributor expectations
 
-* **The questions share vocabulary with the pages.** They were drafted by reading the pages, then verified by script. That favours keyword matching and probably flatters every retriever. A fairer test adds questions written without the page open.
-* **Small sample.** 20 answerable and 10 unanswerable questions.
-* **Evidence matching is a string match.** A passage that states the fact in different words counts as a miss.
-* **Generated answers vary** between runs (no fixed random seed), and results depend on the model named in `eval/results/run_info.json` and in the answer results.
-* **Source links** point to `duckdb.org/docs/stable/...`, which may move ahead of the pinned 2.0 pages.
-* **Not built:** reranking, hybrid keyword+embedding search, query rewriting, retries or branching (the natural next step is LangGraph, once there is something to branch on).
+Suggested contribution workflow:
 
-## How this was built
+1. Describe the problem and proposed change in an issue, especially for larger changes.
+2. Work on a branch in your fork and keep the change focused.
+3. Run the relevant tests and question verification; report failures and anything not run.
+4. For retrieval or generation changes, include the affected evaluation results, configuration and limitations. Generate metrics from the scripts rather than editing numbers to imply a new run.
+5. Submit a pull request explaining the change and its validation. Update usage documentation when behaviour changes, and keep API keys out of commits.
 
-Built with Claude (Anthropic) as a coding assistant. The 30 questions were drafted with Claude and checked against the documents by `eval/verify_questions.py`.
+These are suggested guidelines; the archive contains no separate contribution policy or pull request template.
 
-## Credits
+## Known issues and unfinished work
 
-Documentation text is from the DuckDB documentation (MIT licence). See `NOTICE.md`.
+- Small, source-informed question set may favour lexical retrieval. Phrase matching can miss equivalent evidence. The question verifier checks evidence and selected absent terms; it does not prove semantic unanswerability.
+- Refusal is model-directed, not guaranteed. JSON parsing is permissive rather than schema-validated, and parse errors can be counted as refusals by answer evaluation.
+- Chroma refresh checks chunk IDs only. Content or embedding changes with unchanged IDs require clearing/rebuilding the index.
+- Answer reruns preserve human labels for the same question/configuration even if the generated answer changes; review those labels before reporting accuracy.
+- Dense evaluation, live answer evaluation and a Power BI report are unfinished. Power BI CSVs and a build guide exist; no `.pbix` is included.
+- Hybrid retrieval, reranking, query rewriting and application-level retry/branching workflows are not implemented.
+- Source links target live stable documentation, which can differ from the bundled snapshot. No project-level licence file is included.
